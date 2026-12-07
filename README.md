@@ -1,50 +1,146 @@
-# DETR: End-to-End Object Detection from Scratch
+<div align="center">
 
-Implementation of **DETR (DEtection TRansformer)** from scratch in PyTorch, trained on **PASCAL VOC2007** (20 object classes). Built as Assignment 2 for the CSE4007 Artificial Intelligence course (Hanyang University), with results submitted to a Kaggle leaderboard.
+# DETR: End-to-End Object Detection with Transformers
+
+**A hand-written PyTorch implementation of DETR, fine-tuned on PASCAL VOC2007.**
+
+![Python](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)
+![Dataset](https://img.shields.io/badge/dataset-PASCAL%20VOC2007-4C8BF5)
+![Colab](https://img.shields.io/badge/Google-Colab%20T4-F9AB00?logo=googlecolab&logoColor=white)
+![Kaggle](https://img.shields.io/badge/Kaggle-submission-20BEFF?logo=kaggle&logoColor=white)
+
+[Overview](#overview) · [Architecture](#architecture) · [Loss](#set-based-loss) · [Training](#training) · [Results](#results-and-lessons-learned) · [Report](Project_AI_DETR.pdf)
+
+</div>
+
+---
 
 ## Overview
 
-DETR reformulates object detection as a direct set prediction problem, removing hand-designed components like anchor generation and non-maximum suppression. This project implements the full pipeline from scratch:
+[DETR](https://arxiv.org/abs/2005.12872) (Carion et al., 2020) treats object detection as a **direct set prediction problem**.
+A Transformer decoder turns a fixed set of 100 learned *object queries* into 100 predictions in parallel, and a bipartite matching loss assigns each ground-truth object to exactly one prediction.
+There are no anchor boxes and no non-maximum suppression.
 
-1. **Architecture** — CNN backbone + Transformer encoder-decoder with learned object queries
-2. **Loss functions** — Hungarian matching (via `scipy.optimize.linear_sum_assignment`) combining classification, L1, and GIoU costs
-3. **Training & optimization** — end-to-end training and tuning for detection performance on VOC2007
+In this project, every building block of DETR is written by hand in PyTorch and checked with unit tests:
 
-## Repository Contents
-
-| File | Description |
+| Module | What was implemented |
 |---|---|
-| `assignment2_DETR.ipynb` | Main notebook — architecture, training loop, inference, evaluation, Kaggle submission generation |
-| `assignment2_detr.py` | Script export of the notebook |
-| `Project_AI_DETR.pdf` | Written report covering architecture, methodology, and results |
+| Positional encoding | Sinusoidal 2D encoding, split between the y and x axes |
+| Attention | Multi-head attention with key-padding masks |
+| Encoder / decoder | 6 + 6 post-norm Transformer layers; positions added to queries and keys only |
+| Prediction heads | Linear class head (20 classes + "no object") and 3-layer MLP box head |
+| Matching | Hungarian matcher with `scipy.optimize.linear_sum_assignment` |
+| Losses | Weighted cross-entropy, L1 and Generalized IoU box losses |
 
-## Architecture Notes
+*Assignment 2 of CSE4007 Artificial Intelligence, Hanyang University (Seoul), 2026.*
 
-- Backbone: ResNet-50 (HuggingFace pretrained checkpoint used as a reference/initialization point)
-- Positional embeddings added to queries and keys, **not** to values, in attention layers
-- Post-norm Transformer encoder layers
-- Decoder iterates with `enumerate(self.layers)` to support auxiliary losses at each decoder layer
-- Bipartite matching cost: classification + L1 (box coordinates) + GIoU
+## Architecture
 
-## Training Configuration
+```mermaid
+flowchart LR
+    I["Image"] --> B["ResNet-50<br>backbone"]
+    B --> P["1x1 conv<br>2048 → 256"]
+    P --> E["Transformer encoder<br>6 layers"]
+    PE["2D sinusoidal<br>positional encoding"] --> E
+    E -- "memory" --> D["Transformer decoder<br>6 layers"]
+    Q["100 learned<br>object queries"] --> D
+    D --> C["Class head<br>21 logits"]
+    D --> BB["Box head (MLP)<br>cx, cy, w, h"]
+```
 
-- Optimizer: AdamW with differential learning rates (backbone: `1e-5`, transformer: `1e-4`)
-- LR schedule: StepLR (`step_size=20`, `gamma=0.1`)
-- Gradient clipping: `max_norm=0.1`
-- Mixed-precision training (AMP)
-- Compute: Google Colab, Tesla T4 GPU (16GB)
+| Hyperparameter | Value |
+|---|---|
+| Backbone | ResNet-50 (ImageNet pretrained) |
+| Encoder / decoder layers | 6 / 6 |
+| d<sub>model</sub> / heads / FFN dim | 256 / 8 / 2048 |
+| Object queries | 100 |
+| Dropout | 0.1 |
+| Parameters | about 41 M |
 
-## Reproducing / Running
+## Set-based loss
 
-1. Open `assignment2_DETR.ipynb` in Colab (T4 GPU runtime recommended)
-2. Mount Google Drive for checkpoint persistence across sessions
-3. Adjust key constants as needed: `CONF_THRESHOLD`, `IOU_THRESHOLD`, `NUM_QUERIES`, `D_MODEL`, `BACKBONE_MODEL_TYPE`
-4. Run training, then inference/evaluation cells to generate the Kaggle submission CSV
+**1. Hungarian matching.** For each image, find the assignment $\hat\sigma$ between the $M$ ground-truth objects and the $N = 100$ predictions that minimizes
 
-**Note on evaluation:** the default confidence threshold can be too high and yield zero predictions (mAP = 0.0). Start from a low threshold (e.g. `0.01`) when evaluating.
+$$\hat\sigma = \arg\min_{\sigma} \sum_{i=1}^{M} \Big[\lambda_{\text{cls}}\,\mathcal{L}_{\text{cls}}(i,\sigma(i)) + \lambda_{\text{L1}}\,\lVert b_i - \hat b_{\sigma(i)}\rVert_1 + \lambda_{\text{giou}}\,\mathcal{L}_{\text{giou}}(b_i, \hat b_{\sigma(i)})\Big]$$
 
-## Known Limitations / Practical Notes
+with $\lambda_{\text{cls}} = 1$, $\lambda_{\text{L1}} = 5$, $\lambda_{\text{giou}} = 2$.
 
-- Full-resolution inputs (800×1333, as in the original paper) cause OOM on a T4 due to O(S²) attention memory scaling — inputs were reduced to 320×512 to fit
-- A full Colab runtime restart is required after an OOM error to reliably free GPU memory
-- Checkpoints are saved as nested dicts (`epoch`, `model_state_dict`, `optimizer_state_dict`, `loss`) — load via `checkpoint['model_state_dict']`, not the checkpoint object directly
+**2. Loss on the matched pairs.**
+- **Classification**: cross-entropy over 21 classes. Unmatched queries are trained to predict "no object", with a weight of 0.1 to compensate for the imbalance (almost all of the 100 queries are background).
+- **Boxes**: L1 distance on normalized $(c_x, c_y, w, h)$ plus the Generalized IoU loss
+
+$$\text{GIoU}(A,B) = \text{IoU}(A,B) - \frac{|C \setminus (A \cup B)|}{|C|}$$
+
+where $C$ is the smallest box enclosing $A$ and $B$.
+
+Each module was verified with dedicated checks: output shapes, attention weights summing to 1, masked positions receiving zero weight, identity matching when predictions equal targets, zero box loss for perfect predictions, and negative GIoU for disjoint boxes.
+
+## Training
+
+| Setting | Value |
+|---|---|
+| Dataset | PASCAL VOC2007 trainval (5 011 images, 20 classes) |
+| Initialization | Weights of the public `facebook/detr-resnet-50` checkpoint, except the class head (new 21-way head for VOC) |
+| Input size | Shortest edge 320, longest edge 512 (instead of 800 × 1333, which runs out of memory on a T4) |
+| Optimizer | Adam, learning rate 1 × 10⁻⁵ |
+| Batch size / epochs | 2 / 20 (about 70 000 iterations) |
+| Hardware | Google Colab, Tesla T4 (16 GB), checkpoints saved to Google Drive between sessions |
+
+<p align="center">
+  <img src="assets/loss_curve.png" width="620" alt="Training loss over about 70,000 iterations"><br>
+  <sub>Total training loss: a fast drop during the first few thousand iterations, then a slow, noisy decrease (batch size 2).</sub>
+</p>
+
+## Results and lessons learned
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="assets/ground_truth.png" alt="Ground truth: one train"></td>
+    <td width="50%" align="center"><img src="assets/prediction_low_threshold.png" alt="Predictions with a very low confidence threshold: many overlapping person boxes"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Ground truth</sub></td>
+    <td align="center"><sub>Raw predictions with a confidence threshold of 0.01</sub></td>
+  </tr>
+</table>
+
+The pipeline runs end to end: training, inference on the VOC2007 test set, mAP evaluation and generation of the Kaggle submission file.
+The detection quality, however, stayed low: the test mAP recorded in the notebook is **0.004**.
+
+The example above shows the main symptom. DETR always outputs 100 predictions, and with a confidence threshold of 0.01 almost all of them are drawn, as overlapping low-confidence "person" boxes instead of the single train.
+Main takeaways:
+
+- **Thresholding matters**: DETR has no NMS, so the confidence threshold alone decides which of the 100 queries become detections. Too high a threshold gives no detections (mAP = 0); too low gives clutter like above.
+- **Memory**: attention over the image features scales as O(S²) with the number of feature-map positions S, so the 800 × 1333 resolution of the paper does not fit on a T4; inputs had to be reduced to 320 × 512.
+- **Training budget**: DETR is known to converge slowly (the paper trains for 300 to 500 epochs on COCO). 20 epochs with batch size 2 at reduced resolution is a very small budget.
+- **Possible next steps**: the options studied in the report are data augmentation (scale jitter, flips), auxiliary decoding losses at every decoder layer, a lower learning rate for the backbone than for the Transformer, a warm-up and cosine learning-rate schedule, and mixed precision.
+
+## Repository structure
+
+| File | Content |
+|---|---|
+| [`assignment2_DETR.ipynb`](assignment2_DETR.ipynb) | Main notebook: data pipeline, model, losses, training, evaluation, Kaggle submission |
+| [`assignment2_detr.py`](assignment2_detr.py) | Python export of the notebook |
+| [`Project_AI_DETR.pdf`](Project_AI_DETR.pdf) | Report: derivations, implementation and verification of each module |
+| [`assets/`](assets) | Figures used in this README |
+
+## Running the notebook
+
+1. Open `assignment2_DETR.ipynb` in Google Colab with a **T4 GPU** runtime.
+2. Mount Google Drive: checkpoints are saved there after every epoch so training can resume across sessions.
+3. Run the cells in order. The notebook fetches VOC2007 and the `facebook/detr-resnet-50` weights.
+4. Main settings: `NUM_QUERIES`, `D_MODEL`, `SHORTEST_EDGE` / `LONGEST_EDGE`, `CONF_THRESHOLD`, `IOU_THRESHOLD`.
+5. Checkpoints are dictionaries: load the weights with `model.load_state_dict(checkpoint['model_state_dict'])`.
+6. After an out-of-memory error, restart the Colab runtime to free GPU memory.
+
+## Reference
+
+Carion, N., Massa, F., Synnaeve, G., Usunier, N., Kirillov, A., Zagoruyko, S. (2020).
+*End-to-End Object Detection with Transformers.* ECCV 2020. [arXiv:2005.12872](https://arxiv.org/abs/2005.12872)
+
+---
+
+<div align="center">
+<sub>Alexandre Folleas · CSE4007 Artificial Intelligence · Hanyang University · 2026</sub>
+</div>
